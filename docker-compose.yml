@@ -1,0 +1,112 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: lectory
+      POSTGRES_USER: lectory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lectory-local}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lectory -d lectory"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  api:
+    build: ./backend
+    volumes:
+      - practice_uploads:/app/uploads
+    environment:
+      DATABASE_URL: postgresql+asyncpg://lectory:${POSTGRES_PASSWORD:-lectory-local}@db:5432/lectory
+      REDIS_URL: redis://redis:6379/0
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-3}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+      CORS_ORIGINS: http://localhost:5173,http://localhost:8080
+      JWT_SECRET: ${JWT_SECRET:-local-development-secret-change-before-deploying}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:8080}
+    ports:
+      - "${API_BIND:-0.0.0.0:8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  celery-worker:
+    build: ./backend
+    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "--pool=threads", "--concurrency=${CELERY_CONCURRENCY:-2}", "--loglevel=INFO"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://lectory:${POSTGRES_PASSWORD:-lectory-local}@db:5432/lectory
+      REDIS_URL: redis://redis:6379/0
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-3}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+    depends_on:
+      api: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+  scheduler:
+    build: ./backend
+    command: ["python", "-m", "app.scheduler"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://lectory:${POSTGRES_PASSWORD:-lectory-local}@db:5432/lectory
+      REDIS_URL: redis://redis:6379/0
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-3}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+    depends_on:
+      api: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+  web:
+    build: .
+    ports:
+      - "${WEB_BIND:-0.0.0.0:8080}:80"
+    depends_on: [api]
+  backup:
+    image: postgres:17-alpine
+    profiles: ["backup"]
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGDATABASE: lectory
+      PGUSER: lectory
+      PGPASSWORD: ${POSTGRES_PASSWORD:-lectory-local}
+      TZ: Europe/Moscow
+    volumes:
+      - pg_backups:/backups
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["while true; do stamp=$$(date +%Y%m%d-%H%M%S); pg_dump -Fc -f /backups/lectory-$$stamp.dump && find /backups -type f -name 'lectory-*.dump' -mtime +14 -delete; sleep 86400; done"]
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["production"]
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [web, api]
+    restart: unless-stopped
+volumes:
+  postgres_data:
+  practice_uploads:
+  pg_backups:
+  caddy_data:
+  caddy_config:
